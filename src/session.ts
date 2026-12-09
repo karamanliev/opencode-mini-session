@@ -15,6 +15,7 @@ import {
 import { buildCopiedContext, getSessionEntries } from "./context";
 import { HANDOFF_PROMPT, MINI_SESSION_METADATA_KEY } from "./constants";
 import { getErrorMessage } from "./diagnostics";
+import { createLiveTranscript, mergeTranscript } from "./live";
 import {
   resolveDefaultModel,
   formatResolvedModel,
@@ -35,6 +36,12 @@ import type {
   ResolvedModel,
   ThinkingPreferenceState,
 } from "./types";
+
+const LIVE_FETCH_EVENTS = new Set([
+  "session.step.started",
+  "session.step.ended",
+  "session.step.failed",
+]);
 
 type ModelSelectValue =
   | { type: "default" }
@@ -240,6 +247,13 @@ export async function startQuestion(options: MiniSessionOptions) {
   let hidden = false;
   let continuing = false;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  // The host evicts the transcript cache of background sessions, so the mini
+  // transcript is the durable server copy overlaid with locally buffered events.
+  const liveTranscript = createLiveTranscript();
+  let durableMessages: SessionMessageInfo[] = [];
+  let durableFetch: Promise<void> | undefined;
+  let durableRefetch = false;
+  let needsDurableFetch = false;
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
   let focusTimer: ReturnType<typeof setTimeout> | undefined;
   let spinnerTimer: ReturnType<typeof setInterval> | undefined;
@@ -816,11 +830,36 @@ export async function startQuestion(options: MiniSessionOptions) {
       currentTokenMessageID = latest.messageID;
     };
 
-    const refreshSession = async (generation: number, assistantMessageID?: string) => {
+    const syncDurableMessages = (sessionID: string) => {
+      if (durableFetch) {
+        durableRefetch = true;
+        return durableFetch;
+      }
+      durableFetch = (async () => {
+        do {
+          durableRefetch = false;
+          durableMessages = await fetchSessionMessages(ctx, sessionID);
+        } while (durableRefetch && !closed);
+      })().finally(() => {
+        durableFetch = undefined;
+      });
+      return durableFetch;
+    };
+
+    const refreshSession = async (
+      generation: number,
+      assistantMessageID?: string,
+      fetchDurable = false,
+    ) => {
       if (closed || !tempSessionID || generation !== submissionGeneration) return;
-      // The host projects live parts before plugin event listeners run. Context
-      // reads contain durable content and omit the body of an active stream.
-      const messages = ctx.data.session.message.list(tempSessionID);
+      if (fetchDurable || needsDurableFetch) {
+        needsDurableFetch = false;
+        await syncDurableMessages(tempSessionID);
+        if (closed || generation !== submissionGeneration) return;
+      }
+      // Context reads contain durable content and omit the body of an active
+      // stream, which the locally buffered events supply.
+      const messages = mergeTranscript(durableMessages, liveTranscript.list());
       dialogState.entries = getSessionEntries(messages);
       if (
         dialogState.entries.some((entry) =>
@@ -860,12 +899,13 @@ export async function startQuestion(options: MiniSessionOptions) {
         }
       }
       dialogState.loading = false;
+      dialogState.waitingForResponse = false;
       clearSpinnerTimer();
     };
 
     const completeResponse = () => {
       const generation = submissionGeneration;
-      void refreshSession(generation)
+      void refreshSession(generation, undefined, true)
         .then(() => {
           if (closed || generation !== submissionGeneration) return;
           finishResponse();
@@ -907,8 +947,19 @@ export async function startQuestion(options: MiniSessionOptions) {
       ctx.data.listen(({ details: event }) => {
         if (!("sessionID" in event.data) || event.data.sessionID !== tempSessionID)
           return;
+        const handled = liveTranscript.apply({
+          type: event.type,
+          created: (event as { created?: number }).created,
+          data: event.data as Record<string, any>,
+        });
+        const isDelta = event.type.endsWith(".delta");
+        // Events the buffer does not project (queued user input, usage, ...)
+        // and step boundaries are reconciled with the server copy.
+        if (!isDelta && (!handled || LIVE_FETCH_EVENTS.has(event.type))) {
+          needsDurableFetch = true;
+        }
         scheduleSessionRefresh(
-          event.type.endsWith(".delta") ? 50 : 0,
+          isDelta ? 50 : 0,
           "assistantMessageID" in event.data ? event.data.assistantMessageID : undefined,
         );
       }),

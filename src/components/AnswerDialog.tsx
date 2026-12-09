@@ -108,7 +108,7 @@ export function AnswerDialog(props: AnswerDialogProps) {
   );
   const transcriptWidth = Math.max(20, panelWidth - 6);
   const promptContentWidth = Math.max(10, transcriptWidth - 6);
-  const transcriptHeight = Math.max(1, panelHeight - 13);
+  const transcriptHeight = Math.max(1, panelHeight - 14);
   const transcriptContentWidth = Math.max(20, transcriptWidth - 5);
 
   const messages = createMemo(() => buildMiniMessages(props.state));
@@ -309,7 +309,7 @@ export function AnswerDialog(props: AnswerDialogProps) {
           paddingBottom={1}
           flexDirection="column"
           gap={1}
-          marginTop={1}
+          marginTop={2}
         >
           <box
             width={transcriptWidth}
